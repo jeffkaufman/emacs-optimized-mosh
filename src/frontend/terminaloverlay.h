@@ -269,7 +269,7 @@ private:
   /* Emacs mode: predict next-line, previous-line, and M-x in a terminal
      Emacs, recognized by its mode lines. */
   bool emacs_mode;
-  bool emacs_trusted;              /* a recent Emacs prediction was confirmed */
+  bool emacs_trusted;              /* no Emacs prediction wrong since the last confirmed one */
   bool emacs_last_vertical;        /* previous key was next-line or previous-line */
   int emacs_goal;                  /* goal column for consecutive vertical moves */
   uint64_t emacs_unpredicted_frame; /* frame of the last key we couldn't predict */
@@ -324,7 +324,7 @@ public:
     : last_byte( 0 ), parser(), overlays(), cursors(), local_frame_sent( 0 ), local_frame_acked( 0 ),
       local_frame_late_acked( 0 ), prediction_epoch( 1 ), confirmed_epoch( 0 ), flagging( false ),
       srtt_trigger( false ), glitch_trigger( 0 ), last_quick_confirmation( 0 ), send_interval( 250 ),
-      last_height( 0 ), last_width( 0 ), emacs_mode( false ), emacs_trusted( false ),
+      last_height( 0 ), last_width( 0 ), emacs_mode( false ), emacs_trusted( true ),
       emacs_last_vertical( false ), emacs_goal( 0 ), emacs_unpredicted_frame( 0 ),
       display_preference( Adaptive ), predict_overwrite( false )
   {}

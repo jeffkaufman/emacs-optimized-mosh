@@ -39,6 +39,33 @@
 #include "src/frontend/terminaloverlay.h"
 #include "src/frontend/emacspredict.h"
 
+#include <cstdarg>
+#include <cstdio>
+
+/* Debug log for Emacs mode: set MOSH_EMACS_DEBUG to a file name. */
+static void emacs_debug( const char* fmt, ... )
+{
+  static FILE* f = nullptr;
+  static bool checked = false;
+  if ( !checked ) {
+    checked = true;
+    const char* path = getenv( "MOSH_EMACS_DEBUG" );
+    if ( path ) {
+      f = fopen( path, "a" );
+    }
+  }
+  if ( !f ) {
+    return;
+  }
+  fprintf( f, "%llu ", (unsigned long long)Network::timestamp() );
+  va_list ap;
+  va_start( ap, fmt );
+  vfprintf( f, fmt, ap );
+  va_end( ap );
+  fputc( '\n', f );
+  fflush( f );
+}
+
 using namespace Overlay;
 
 void ConditionalOverlayCell::apply( Framebuffer& fb, uint64_t confirmed_epoch, int row, bool flag ) const
@@ -393,7 +420,8 @@ void PredictionEngine::kill_epoch( uint64_t epoch, const Framebuffer& fb )
 
 void PredictionEngine::reset( void )
 {
-  emacs_trusted = false;
+  emacs_debug( "reset (sent %llu acked %llu late %llu)", (unsigned long long)local_frame_sent,
+               (unsigned long long)local_frame_acked, (unsigned long long)local_frame_late_acked );
   cursors.clear();
   overlays.clear();
   become_tentative();
@@ -572,6 +600,11 @@ void PredictionEngine::cull( const Framebuffer& fb )
   /* go through cursor predictions */
   if ( !cursors.empty()
        && cursor().get_validity( fb, local_frame_acked, local_frame_late_acked ) == IncorrectOrExpired ) {
+    emacs_debug( "cursor wrong: predicted (%d,%d) actual (%d,%d) expiration %llu", cursor().row, cursor().col,
+                 fb.ds.get_cursor_row(), fb.ds.get_cursor_col(), (unsigned long long)cursor().expiration_frame );
+    if ( cursor().emacs_credit ) {
+      emacs_trusted = false;
+    }
     /*
       fprintf( stderr, "Sadly, we're predicting (%d,%d) vs. (%d,%d) [tau: %ld, expiration_time=%ld, now=%ld]\n",
       cursor().row, cursor().col,
@@ -945,6 +978,8 @@ bool PredictionEngine::emacs_vertical( int dir, const Framebuffer& fb )
   /* We can only predict from a known position: either the server has seen
      every key we didn't predict, or we predicted everything since. */
   if ( !emacs_ready() ) {
+    emacs_debug( "vertical %d: not ready (late %llu < unpredicted %llu)", dir,
+                 (unsigned long long)local_frame_late_acked, (unsigned long long)emacs_unpredicted_frame );
     return false;
   }
 
@@ -956,6 +991,7 @@ bool PredictionEngine::emacs_vertical( int dir, const Framebuffer& fb )
 
   int new_row, new_col;
   if ( !EmacsPredict::predict_vertical( fb, row, col, emacs_goal, dir, new_row, new_col ) ) {
+    emacs_debug( "vertical %d from (%d,%d): declined", dir, row, col );
     return false;
   }
 
@@ -981,6 +1017,9 @@ bool PredictionEngine::emacs_vertical( int dir, const Framebuffer& fb )
   if ( emacs_trusted && confirmed_epoch < prediction_epoch ) {
     confirmed_epoch = prediction_epoch;
   }
+  emacs_debug( "vertical %d from (%d,%d) -> (%d,%d) frame %llu epoch %llu confirmed %llu trusted %d", dir, row,
+               col, new_row, new_col, (unsigned long long)( local_frame_sent + 1 ),
+               (unsigned long long)prediction_epoch, (unsigned long long)confirmed_epoch, emacs_trusted );
   return true;
 }
 
@@ -1050,6 +1089,8 @@ void PredictionEngine::emacs_confirm_cursors( const Framebuffer& fb )
         confirmed_epoch = it->tentative_until_epoch;
       }
       emacs_trusted = true;
+      emacs_debug( "confirmed (%d,%d) epoch %llu", it->row, it->col,
+                   (unsigned long long)it->tentative_until_epoch );
       return;
     }
   }
