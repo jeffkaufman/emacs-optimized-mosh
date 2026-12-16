@@ -87,13 +87,14 @@ class ConditionalCursorMove : public ConditionalOverlay
 {
 public:
   int row;
+  bool emacs_credit; /* an Emacs-specific prediction that can confirm its epoch */
 
   void apply( Framebuffer& fb, uint64_t confirmed_epoch ) const;
 
   Validity get_validity( const Framebuffer& fb, uint64_t early_ack, uint64_t late_ack ) const;
 
   ConditionalCursorMove( uint64_t s_exp, int s_row, int s_col, uint64_t s_tentative )
-    : ConditionalOverlay( s_exp, s_col, s_tentative ), row( s_row )
+    : ConditionalOverlay( s_exp, s_col, s_tentative ), row( s_row ), emacs_credit( false )
   {}
 };
 
@@ -265,6 +266,20 @@ private:
 
   int last_height, last_width;
 
+  /* Emacs mode: predict next-line, previous-line, and M-x in a terminal
+     Emacs, recognized by its mode lines. */
+  bool emacs_mode;
+  bool emacs_trusted;              /* a recent Emacs prediction was confirmed */
+  bool emacs_last_vertical;        /* previous key was next-line or previous-line */
+  int emacs_goal;                  /* goal column for consecutive vertical moves */
+  uint64_t emacs_unpredicted_frame; /* frame of the last key we couldn't predict */
+
+  bool emacs_ready( void ) const { return local_frame_late_acked >= emacs_unpredicted_frame; }
+  void emacs_base( const Framebuffer& fb, int& row, int& col ) const;
+  bool emacs_vertical( int dir, const Framebuffer& fb );
+  bool emacs_mx( const Framebuffer& fb );
+  void emacs_confirm_cursors( const Framebuffer& fb );
+
 public:
   enum DisplayPreference
   {
@@ -289,6 +304,7 @@ private:
 public:
   void set_display_preference( DisplayPreference s_pref ) { display_preference = s_pref; }
   void set_predict_overwrite( bool overwrite ) { predict_overwrite = overwrite; }
+  void set_emacs_mode( bool s_emacs_mode ) { emacs_mode = s_emacs_mode; }
 
   void apply( Framebuffer& fb ) const;
   void new_user_byte( char the_byte, const Framebuffer& fb );
@@ -308,7 +324,9 @@ public:
     : last_byte( 0 ), parser(), overlays(), cursors(), local_frame_sent( 0 ), local_frame_acked( 0 ),
       local_frame_late_acked( 0 ), prediction_epoch( 1 ), confirmed_epoch( 0 ), flagging( false ),
       srtt_trigger( false ), glitch_trigger( 0 ), last_quick_confirmation( 0 ), send_interval( 250 ),
-      last_height( 0 ), last_width( 0 ), display_preference( Adaptive ), predict_overwrite( false )
+      last_height( 0 ), last_width( 0 ), emacs_mode( false ), emacs_trusted( false ),
+      emacs_last_vertical( false ), emacs_goal( 0 ), emacs_unpredicted_frame( 0 ),
+      display_preference( Adaptive ), predict_overwrite( false )
   {}
 };
 

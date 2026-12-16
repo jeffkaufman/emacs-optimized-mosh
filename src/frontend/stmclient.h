@@ -33,6 +33,7 @@
 #ifndef STM_CLIENT_HPP
 #define STM_CLIENT_HPP
 
+#include <cstdlib>
 #include <memory>
 #include <string>
 
@@ -118,6 +119,10 @@ public:
     }
     if ( predict_overwrite && !strcmp( predict_overwrite, "yes" ) ) {
       overlays.get_prediction_engine().set_predict_overwrite( true );
+    }
+    const char* predict_emacs = getenv( "MOSH_PREDICT_EMACS" );
+    if ( predict_emacs && !strcmp( predict_emacs, "yes" ) ) {
+      overlays.get_prediction_engine().set_emacs_mode( true );
     }
   }
 

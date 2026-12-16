@@ -37,6 +37,7 @@
 #include <typeinfo>
 
 #include "src/frontend/terminaloverlay.h"
+#include "src/frontend/emacspredict.h"
 
 using namespace Overlay;
 
@@ -392,6 +393,7 @@ void PredictionEngine::kill_epoch( uint64_t epoch, const Framebuffer& fb )
 
 void PredictionEngine::reset( void )
 {
+  emacs_trusted = false;
   cursors.clear();
   overlays.clear();
   become_tentative();
@@ -563,6 +565,10 @@ void PredictionEngine::cull( const Framebuffer& fb )
     i = inext;
   }
 
+  if ( emacs_mode ) {
+    emacs_confirm_cursors( fb );
+  }
+
   /* go through cursor predictions */
   if ( !cursors.empty()
        && cursor().get_validity( fb, local_frame_acked, local_frame_late_acked ) == IncorrectOrExpired ) {
@@ -649,6 +655,34 @@ void PredictionEngine::new_user_byte( char the_byte, const Framebuffer& fb )
     */
 
     const std::type_info& type_act = typeid( act );
+
+    if ( emacs_mode ) {
+      int dir = 0;
+      if ( type_act == typeid( Parser::CSI_Dispatch ) && act.char_present
+           && ( act.ch == L'A' || act.ch == L'B' ) ) { /* up and down arrows */
+        dir = act.ch == L'A' ? -1 : 1;
+      } else if ( type_act == typeid( Parser::Execute ) && act.char_present
+                  && ( act.ch == 0x10 || act.ch == 0x0e ) ) { /* C-p and C-n */
+        dir = act.ch == 0x10 ? -1 : 1;
+      }
+      if ( dir ) {
+        bool handled = emacs_vertical( dir, fb );
+        emacs_last_vertical = true;
+        if ( handled ) {
+          continue;
+        }
+        become_tentative();
+        continue;
+      }
+      emacs_last_vertical = false;
+
+      if ( type_act == typeid( Parser::Esc_Dispatch ) && act.char_present && act.ch == L'x' ) {
+        if ( emacs_mx( fb ) ) {
+          continue;
+        }
+      }
+    }
+
     if ( type_act == typeid( Parser::Print ) ) {
       /* make new prediction */
 
@@ -864,6 +898,10 @@ void PredictionEngine::newline_carriage_return( const Framebuffer& fb )
 
 void PredictionEngine::become_tentative( void )
 {
+  /* Whatever this key did, we no longer know where the cursor is until the
+     server has caught up with it. */
+  emacs_unpredicted_frame = local_frame_sent + 1;
+
   if ( display_preference != Experimental ) {
     prediction_epoch++;
   }
@@ -889,4 +927,130 @@ bool PredictionEngine::active( void ) const
   }
 
   return false;
+}
+
+void PredictionEngine::emacs_base( const Framebuffer& fb, int& row, int& col ) const
+{
+  if ( cursors.empty() ) {
+    row = fb.ds.get_cursor_row();
+    col = fb.ds.get_cursor_col();
+  } else {
+    row = cursors.back().row;
+    col = cursors.back().col;
+  }
+}
+
+bool PredictionEngine::emacs_vertical( int dir, const Framebuffer& fb )
+{
+  /* We can only predict from a known position: either the server has seen
+     every key we didn't predict, or we predicted everything since. */
+  if ( !emacs_ready() ) {
+    return false;
+  }
+
+  int row, col;
+  emacs_base( fb, row, col );
+  if ( !emacs_last_vertical ) {
+    emacs_goal = col;
+  }
+
+  int new_row, new_col;
+  if ( !EmacsPredict::predict_vertical( fb, row, col, emacs_goal, dir, new_row, new_col ) ) {
+    return false;
+  }
+
+  /* The screen we're predicting from is the server's; don't move onto a
+     row where we've predicted other changes. */
+  for ( overlays_type::const_iterator i = overlays.begin(); i != overlays.end(); i++ ) {
+    if ( i->row_num != new_row ) {
+      continue;
+    }
+    for ( overlay_cells_type::const_iterator j = i->overlay_cells.begin(); j != i->overlay_cells.end(); j++ ) {
+      if ( j->active ) {
+        return false;
+      }
+    }
+  }
+
+  init_cursor( fb );
+  cursors.push_back( ConditionalCursorMove( local_frame_sent + 1, new_row, new_col, prediction_epoch ) );
+  cursor().active = true;
+  cursor().emacs_credit = true;
+  cursor().expire( local_frame_sent + 1, timestamp() );
+
+  if ( emacs_trusted && confirmed_epoch < prediction_epoch ) {
+    confirmed_epoch = prediction_epoch;
+  }
+  return true;
+}
+
+bool PredictionEngine::emacs_mx( const Framebuffer& fb )
+{
+  if ( !emacs_ready() ) {
+    return false;
+  }
+
+  int row, col;
+  emacs_base( fb, row, col );
+  const int mrow = EmacsPredict::minibuffer_row_for_mx( fb, row );
+  if ( mrow < 0 ) {
+    return false;
+  }
+
+  /* Emacs shows its prompt in a new epoch: we'll only display it once we
+     trust Emacs mode, or the server confirms part of the prompt. */
+  become_tentative();
+  emacs_unpredicted_frame = 0;
+
+  const uint64_t now = timestamp();
+  const wchar_t* prompt = L"M-x ";
+  ConditionalOverlayRow& the_row = get_or_make_row( mrow, fb.ds.get_width() );
+  for ( int i = 0; i < fb.ds.get_width(); i++ ) {
+    ConditionalOverlayCell& cell = the_row.overlay_cells[i];
+    cell.reset_with_orig();
+    cell.active = true;
+    cell.unknown = false;
+    cell.tentative_until_epoch = prediction_epoch;
+    cell.expire( local_frame_sent + 1, now );
+    const Cell& actual = *fb.get_cell( mrow, i );
+    cell.original_contents.push_back( actual );
+    cell.replacement = actual;
+    cell.replacement.get_renditions() = Renditions( 0 );
+    cell.replacement.clear();
+    cell.replacement.append( i < 4 ? prompt[i] : L' ' );
+  }
+
+  init_cursor( fb );
+  cursors.push_back( ConditionalCursorMove( local_frame_sent + 1, mrow, 4, prediction_epoch ) );
+  cursor().active = true;
+  cursor().expire( local_frame_sent + 1, now );
+
+  if ( emacs_trusted ) {
+    confirmed_epoch = prediction_epoch;
+  }
+  return true;
+}
+
+void PredictionEngine::emacs_confirm_cursors( const Framebuffer& fb )
+{
+  /* The server's screen reflects at least the newest cursor prediction it
+     has acknowledged, and maybe some after it.  If the real cursor is where
+     one of those said it would be, that confirms its epoch. */
+  cursors_type::const_iterator start = cursors.begin();
+  for ( cursors_type::const_iterator it = cursors.begin(); it != cursors.end(); it++ ) {
+    if ( it->get_validity( fb, local_frame_acked, local_frame_late_acked ) != Pending ) {
+      start = it;
+    }
+  }
+
+  for ( cursors_type::const_iterator it = start; it != cursors.end(); it++ ) {
+    if ( it->active && it->emacs_credit && it->row == fb.ds.get_cursor_row()
+         && it->col == fb.ds.get_cursor_col() ) {
+      if ( it->tentative_until_epoch > confirmed_epoch ) {
+        confirmed_epoch = it->tentative_until_epoch;
+      }
+      emacs_trusted = true;
+      return;
+    }
+  }
 }
