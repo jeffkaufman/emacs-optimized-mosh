@@ -64,7 +64,7 @@ enum class Op
   Newline,
   MetaX,
   SetMark,
-  Unknown /* can't predict, and later typing may not go into the buffer */
+  Unknown /* can't predict */
 };
 
 struct Key
@@ -74,9 +74,10 @@ struct Key
 };
 
 /* Apply a key to fb the way Emacs would.  goal is the goal column for runs
-   of vertical moves: -1 if the last key wasn't one.  Returns false, leaving
+   of vertical moves: -1 if the last key wasn't one.  If underline is set,
+   underline typed text.  Returns false, leaving
    fb in an unspecified state, if we can't tell what Emacs would do. */
-bool apply_key( Framebuffer& fb, const Key& key, int& goal );
+bool apply_key( Framebuffer& fb, const Key& key, int& goal, bool underline );
 
 /* Turns bytes from the keyboard into keys. */
 class KeyParser
@@ -134,12 +135,14 @@ private:
   bool is_active;
   uint64_t state_num, echo_ack;
 
-  /* Typing might not be echoed (passwords, isearch, read-only buffers), so
-     only show it once the server has echoed some since the last key that
-     could have changed what typing does. */
+  /* If typing turns out not to do what we thought (a read-only buffer, say)
+     stop showing it until we've seen the server echo some.  Until then we do
+     show it, which includes the first characters of a password typed into
+     Emacs. */
   uint64_t text_epoch, confirmed_text_epoch;
 
   uint64_t rtt;
+  bool underline; /* mark unconfirmed typing */
 
   void add_key( const Key& key, uint64_t frame, uint64_t now );
   void resync( uint64_t now );
@@ -153,6 +156,7 @@ public:
   void user_byte( char c, uint64_t frame, uint64_t now );
   /* Something we can't model went to the server: a paste, or a resize. */
   void interrupt( uint64_t frame, uint64_t now );
+  void set_underline( bool s_underline ) { underline = s_underline; }
   void set_rtt( uint64_t s_rtt ) { rtt = s_rtt; }
   void frame_sent( uint64_t frame, uint64_t now );
   void update( const Framebuffer& fb, uint64_t s_state_num, uint64_t s_echo_ack, uint64_t now );

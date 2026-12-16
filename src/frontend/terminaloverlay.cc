@@ -625,6 +625,12 @@ bool PredictionEngine::apply_emacs( Framebuffer& fb )
   if ( !emacs_mode || display_preference == Never ) {
     return false;
   }
+  if ( send_interval > FLAG_TRIGGER_HIGH ) {
+    flagging = true;
+  } else if ( send_interval <= FLAG_TRIGGER_LOW ) {
+    flagging = false;
+  }
+  emacs.set_underline( flagging );
   emacs.update( fb, remote_state_num, local_frame_late_acked, timestamp() );
   if ( !emacs.active() ) {
     return false;

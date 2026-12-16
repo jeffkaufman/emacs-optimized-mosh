@@ -188,7 +188,18 @@ static void clear_from( Framebuffer& fb, int row, int col )
   }
 }
 
-static bool insert_char( Framebuffer& fb, int row, int col, wchar_t ch )
+/* Typed text usually looks like what it follows.  On slow links we also
+   underline it until the server confirms it. */
+static Renditions typed_renditions( const Cell* previous, wchar_t ch, bool underline )
+{
+  Renditions r = previous ? previous->get_renditions() : Renditions( 0 );
+  if ( underline ) {
+    r.set_attribute( Renditions::underlined, ch != L' ' );
+  }
+  return r;
+}
+
+static bool insert_char( Framebuffer& fb, int row, int col, wchar_t ch, bool underline )
 {
   const int width = fb.ds.get_width();
   const int end = text_end( fb, row );
@@ -198,8 +209,7 @@ static bool insert_char( Framebuffer& fb, int row, int col, wchar_t ch )
   for ( int c = std::max( end, col ); c > col; c-- ) {
     *fb.get_mutable_cell( row, c ) = Cell( *fb.get_cell( row, c - 1 ) );
   }
-  const Renditions r = col > 0 ? fb.get_cell( row, col - 1 )->get_renditions() : Renditions( 0 );
-  set_cell( fb, row, col, ch, r );
+  set_cell( fb, row, col, ch, typed_renditions( col > 0 ? fb.get_cell( row, col - 1 ) : nullptr, ch, underline ) );
   move_to( fb, row, col + 1 );
   return true;
 }
@@ -318,7 +328,7 @@ static bool auto_fill_on( const Framebuffer& fb, int bottom )
   return row_text( fb, bottom + 1 ).find( "Fill" ) != std::string::npos;
 }
 
-static bool edit_line( Framebuffer& fb, const Key& key, int top, int bottom )
+static bool edit_line( Framebuffer& fb, const Key& key, int top, int bottom, bool underline )
 {
   const int row = fb.ds.get_cursor_row();
   Line line;
@@ -334,9 +344,7 @@ static bool edit_line( Framebuffer& fb, const Key& key, int top, int bottom )
         return false;
       }
       Cell c( 0 );
-      if ( point > 0 ) {
-        c.set_renditions( cells[point - 1].get_renditions() );
-      }
+      c.set_renditions( typed_renditions( point > 0 ? &cells[point - 1] : nullptr, key.ch, underline ) );
       c.append( key.ch );
       cells.insert( cells.begin() + point, c );
       if ( key.ch != L' ' || point + 1 <= FILL_COLUMN || !auto_fill_on( fb, bottom ) ) {
@@ -414,15 +422,36 @@ static bool edit_line( Framebuffer& fb, const Key& key, int top, int bottom )
   }
 }
 
-static bool apply_in_minibuffer( Framebuffer& fb, const Key& key )
+enum class Prompt
+{
+  None,
+  ISearch,  /* typing goes to the search; most other keys end it */
+  SingleKey /* each key is an answer, not text */
+};
+
+/* Is there something in the echo area that changes what keys do? */
+static Prompt active_prompt( const Framebuffer& fb )
+{
+  const std::string echo = row_text( fb, fb.ds.get_height() - 1 );
+  auto has = [&]( const char* text ) { return echo.find( text ) != std::string::npos; };
+  if ( has( "I-search" ) ) {
+    return Prompt::ISearch;
+  }
+  if ( has( "SPC to leave" ) /* ispell */ || has( "Query replacing" ) || has( "y or n" ) || has( "(y, n" ) ) {
+    return Prompt::SingleKey;
+  }
+  return Prompt::None;
+}
+
+static bool apply_in_minibuffer( Framebuffer& fb, const Key& key, bool underline )
 {
   const int row = fb.ds.get_cursor_row(), col = fb.ds.get_cursor_col();
   switch ( key.op ) {
     case Op::Insert:
-      return insert_char( fb, row, col, key.ch );
+      return insert_char( fb, row, col, key.ch, underline );
     case Op::Backspace:
-      /* Don't delete into what might be the prompt. */
-      if ( col <= 4 || row_text( fb, row ).compare( 0, 4, "M-x " ) != 0 ) {
+      /* Don't delete into the prompt, which ends with a space. */
+      if ( col == 0 || fb.get_cell( row, col - 1 )->is_blank() ) {
         return false;
       }
       delete_char( fb, row, col - 1 );
@@ -433,20 +462,36 @@ static bool apply_in_minibuffer( Framebuffer& fb, const Key& key )
   }
 }
 
-bool apply_key( Framebuffer& fb, const Key& key, int& goal )
+bool apply_key( Framebuffer& fb, const Key& key, int& goal, bool underline )
 {
   const int width = fb.ds.get_width(), height = fb.ds.get_height();
   const int row = fb.ds.get_cursor_row(), col = fb.ds.get_cursor_col();
   const int old_goal = goal;
   goal = -1;
 
+  const Prompt prompt = active_prompt( fb );
+  if ( prompt == Prompt::SingleKey ) {
+    return false;
+  }
+
   int top, bottom;
   if ( !find_window( fb, row, top, bottom ) ) {
-    return row > last_bar_row( fb ) && apply_in_minibuffer( fb, key );
+    return prompt == Prompt::None && row > last_bar_row( fb ) && apply_in_minibuffer( fb, key, underline );
   }
   const int end = text_end( fb, row );
   if ( end < 0 || col >= width - 1 ) {
     return false;
+  }
+
+  if ( prompt == Prompt::ISearch ) {
+    if ( key.op == Op::Insert || key.op == Op::Backspace || key.op == Op::Unknown ) {
+      return false;
+    }
+    /* Anything else ends the search, and all but return then acts as usual. */
+    clear_from( fb, height - 1, 0 );
+    if ( key.op == Op::Newline ) {
+      return true;
+    }
   }
 
   switch ( key.op ) {
@@ -526,7 +571,7 @@ bool apply_key( Framebuffer& fb, const Key& key, int& goal )
     case Op::Delete:
     case Op::KillLine:
     case Op::Newline:
-      return edit_line( fb, key, top, bottom );
+      return edit_line( fb, key, top, bottom, underline );
 
     case Op::MetaX: {
       if ( !is_bar_row( fb, height - 2 ) ) {
@@ -670,7 +715,7 @@ bool KeyParser::input( unsigned char c, Key& key )
 
 Engine::Engine()
   : parser(), keys(), applied( 0 ), before(), server( 1, 1 ), shown( 1, 1 ), is_active( false ),
-    state_num( uint64_t( -1 ) ), echo_ack( 0 ), text_epoch( 1 ), confirmed_text_epoch( 0 ), rtt( 1000 )
+    state_num( uint64_t( -1 ) ), echo_ack( 0 ), text_epoch( 1 ), confirmed_text_epoch( 1 ), rtt( 1000 ), underline( false )
 {}
 
 void Engine::user_byte( char c, uint64_t frame, uint64_t now )
@@ -695,16 +740,6 @@ void Engine::add_key( const Key& key, uint64_t frame, uint64_t now )
     keys.pop_front();
     before = Snapshot();
     applied = applied ? applied - 1 : 0;
-  }
-  bool changes_typing = key.op == Op::Unknown;
-  if ( key.op == Op::Newline ) {
-    /* Fine in a buffer, but in the minibuffer it runs something. */
-    int top, bottom;
-    const Snapshot& s = snapshot( keys.size() );
-    changes_typing = !is_active || !s.valid || !find_window( server, s.row, top, bottom );
-  }
-  if ( changes_typing ) {
-    text_epoch++;
   }
   PendingKey p = { key, frame, 0, 0, text_epoch, false, Snapshot() };
   keys.push_back( p );
@@ -865,7 +900,7 @@ void Engine::replay( void )
   bool ok = true, display = true;
   for ( size_t n = applied; n < keys.size(); n++ ) {
     PendingKey& k = keys[n];
-    if ( ok && !apply_key( model, k.key, goal ) ) {
+    if ( ok && !apply_key( model, k.key, goal, underline ) ) {
       ok = false;
       if ( !k.logged ) {
         debug( "can't predict key %d at (%d,%d)", int( k.key.op ), n == applied ? base.row : keys[n - 1].after.row,
