@@ -19,32 +19,150 @@
 #ifndef EMACS_PREDICT_HPP
 #define EMACS_PREDICT_HPP
 
+#include <cstdint>
+#include <deque>
+#include <string>
+
 #include "src/terminal/terminalframebuffer.h"
 
-/* Screen-only heuristics for predicting what a terminal Emacs will do with
-   a few keys.  These only look at the framebuffer; the PredictionEngine is
-   responsible for deciding whether to trust and display the results. */
+/* Local prediction for a terminal Emacs.
+
+   Keys the server hasn't processed yet are kept in a list.  Whenever a new
+   screen arrives we work out how many of those keys it already reflects, and
+   replay the rest on a copy of it.  There is no other state to get out of
+   step: a key we can't predict only stops the replay until the server has
+   handled it, and with nothing in flight we show exactly the server's
+   screen. */
 namespace EmacsPredict {
+
+using Terminal::Framebuffer;
 
 /* A full-width row drawn entirely in a highlighted face, as Emacs draws a
    mode line (inverse video on 8/16 color terminals, a grey background on
    256 color ones). */
-bool is_bar_row( const Terminal::Framebuffer& fb, int row );
+bool is_bar_row( const Framebuffer& fb, int row );
 
-/* If row is a text row of an Emacs window, set top and bottom to the first
-   and last text rows of that window and return true.  The window must have
-   a mode line below it, and must not be the minibuffer. */
-bool find_window( const Terminal::Framebuffer& fb, int row, int& top, int& bottom );
+/* Does this look like Emacs: a mode line with a minibuffer below it? */
+bool looks_like_emacs( const Framebuffer& fb );
 
-/* Predict where the cursor lands after previous-line (dir = -1) or
-   next-line (dir = +1) from (row, col), with goal column goal.  Returns
-   false if the move can't be predicted from what's on screen, for example
-   because Emacs would have to scroll. */
-bool predict_vertical( const Terminal::Framebuffer& fb, int row, int col, int goal, int dir, int& new_row, int& new_col );
+/* If row is a text row of an Emacs window (not the minibuffer), set top and
+   bottom to the first and last text rows of that window. */
+bool find_window( const Framebuffer& fb, int row, int& top, int& bottom );
 
-/* The row M-x's prompt appears on (the minibuffer), or -1 if the screen
-   doesn't look like Emacs with the cursor in a normal window. */
-int minibuffer_row_for_mx( const Terminal::Framebuffer& fb, int cursor_row );
+enum class Op
+{
+  Up,
+  Down,
+  Left,
+  Right,
+  LineStart,
+  LineEnd,
+  Insert,
+  Backspace,
+  Delete,
+  KillLine,
+  Newline,
+  MetaX,
+  SetMark,
+  Unknown /* can't predict, and later typing may not go into the buffer */
+};
+
+struct Key
+{
+  Op op;
+  wchar_t ch;
+};
+
+/* Apply a key to fb the way Emacs would.  goal is the goal column for runs
+   of vertical moves: -1 if the last key wasn't one.  Returns false, leaving
+   fb in an unspecified state, if we can't tell what Emacs would do. */
+bool apply_key( Framebuffer& fb, const Key& key, int& goal );
+
+/* Turns bytes from the keyboard into keys. */
+class KeyParser
+{
+private:
+  enum
+  {
+    Ground,
+    Escape,
+    Control_Sequence,
+    Prefix,
+    UTF8
+  } state;
+  bool csi_has_params;
+  int utf8_left;
+  wchar_t utf8_char;
+
+  Key ground( unsigned char c );
+
+public:
+  KeyParser() : state( Ground ), csi_has_params( false ), utf8_left( 0 ), utf8_char( 0 ) {}
+  /* Returns true if c completed a key. */
+  bool input( unsigned char c, Key& key );
+};
+
+class Engine
+{
+private:
+  struct Snapshot
+  {
+    bool valid;
+    int row, col, goal;
+    std::string text; /* of the cursor's row */
+    Snapshot() : valid( false ), row( 0 ), col( 0 ), goal( -1 ), text() {}
+  };
+
+  struct PendingKey
+  {
+    Key key;
+    uint64_t frame;    /* client state that carries this key to the server */
+    uint64_t sent_at;  /* 0 if not sent yet */
+    uint64_t acked_at; /* 0 if not acked yet */
+    uint64_t text_epoch;
+    bool logged;
+    Snapshot after; /* what we expect once Emacs has handled this key */
+  };
+
+  KeyParser parser;
+  std::deque<PendingKey> keys;
+  size_t applied;  /* how many of keys the server's screen already reflects */
+  Snapshot before; /* expected state before keys.front() */
+
+  Framebuffer server; /* latest screen from the server */
+  Framebuffer shown;  /* server plus displayable predictions */
+  bool is_active;
+  uint64_t state_num, echo_ack;
+
+  /* Typing might not be echoed (passwords, isearch, read-only buffers), so
+     only show it once the server has echoed some since the last key that
+     could have changed what typing does. */
+  uint64_t text_epoch, confirmed_text_epoch;
+
+  uint64_t rtt;
+
+  void add_key( const Key& key, uint64_t frame, uint64_t now );
+  void resync( uint64_t now );
+  void replay( void );
+  void drop_old_keys( uint64_t now );
+  const Snapshot& snapshot( size_t n ) const { return n == 0 ? before : keys[n - 1].after; }
+
+public:
+  Engine();
+
+  void user_byte( char c, uint64_t frame, uint64_t now );
+  /* Something we can't model went to the server: a paste, or a resize. */
+  void interrupt( uint64_t frame, uint64_t now );
+  void set_rtt( uint64_t s_rtt ) { rtt = s_rtt; }
+  void frame_sent( uint64_t frame, uint64_t now );
+  void update( const Framebuffer& fb, uint64_t s_state_num, uint64_t s_echo_ack, uint64_t now );
+
+  /* Is Emacs on the screen? */
+  bool active( void ) const { return is_active; }
+  void apply( Framebuffer& fb ) const { fb = shown; }
+  /* Do we need to be called again soon even if nothing happens? */
+  bool waiting( void ) const { return is_active && !keys.empty(); }
+};
 
 }
 

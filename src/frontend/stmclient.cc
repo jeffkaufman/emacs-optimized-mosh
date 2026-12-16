@@ -305,6 +305,8 @@ void STMClient::process_network_input( void )
   overlays.get_prediction_engine().set_send_interval( network->send_interval() );
   overlays.get_prediction_engine().set_local_frame_late_acked(
     network->get_latest_remote_state().state.get_echo_ack() );
+  overlays.get_prediction_engine().set_remote_state_num( network->get_remote_state_num() );
+  overlays.get_prediction_engine().set_rtt( network->get_SRTT() );
 }
 
 bool STMClient::process_user_input( int fd )
@@ -332,6 +334,7 @@ bool STMClient::process_user_input( int fd )
   bool paste = bytes_read > 100;
   if ( paste ) {
     overlays.get_prediction_engine().reset();
+    overlays.get_prediction_engine().emacs_interrupt();
   }
 
   for ( int i = 0; i < bytes_read; i++ ) {
@@ -426,6 +429,8 @@ bool STMClient::process_resize( void )
 
   /* tell prediction engine */
   overlays.get_prediction_engine().reset();
+  overlays.get_prediction_engine().set_local_frame_sent( network->get_sent_state_last() );
+  overlays.get_prediction_engine().emacs_interrupt();
 
   return true;
 }
@@ -551,6 +556,7 @@ bool STMClient::main( void )
       }
 
       network->tick();
+      overlays.get_prediction_engine().emacs_frame_sent( network->get_sent_state_last() );
 
       std::string& send_error = network->get_send_error();
       if ( !send_error.empty() ) {

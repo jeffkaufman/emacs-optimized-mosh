@@ -104,6 +104,7 @@ public:
   MyState& get_current_state( void ) { return sender.get_current_state(); }
   void set_current_state( const MyState& x ) { sender.set_current_state( x ); }
 
+  double get_SRTT( void ) const { return connection.get_SRTT(); }
   uint64_t get_remote_state_num( void ) const { return received_states.back().num; }
 
   const TimestampedState<RemoteState>& get_latest_remote_state( void ) const { return received_states.back(); }
