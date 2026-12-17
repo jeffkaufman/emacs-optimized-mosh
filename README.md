@@ -8,7 +8,7 @@ a round trip to the server. This version recognizes when Emacs is on the
 screen, and works out for itself what most common keys will do.
 
 For background, see the blog post:
-https://www.jefftk.com/p/emacs-optimized-mosh
+https://www.jefftk.com/p/instant-emacs-over-laggy-connections
 
 What it predicts
 ----------------
