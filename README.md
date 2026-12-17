@@ -1,3 +1,86 @@
+Emacs-optimized Mosh
+====================
+
+This is a fork of [Mosh](https://mosh.org/) that makes much better predictions
+when you're using Emacs in a terminal. Regular Mosh can show most typing and
+left and right arrow presses immediately, but nearly everything else waits for
+a round trip to the server. This version recognizes when Emacs is on the
+screen, and works out for itself what most common keys will do.
+
+For background, see the blog post:
+https://www.jefftk.com/p/emacs-optimized-mosh
+
+What it predicts
+----------------
+
+   * Moving: the arrow keys, `C-n`, `C-p`, `C-f`, `C-b`, `C-a`, `C-e`, `M-f`,
+     `M-b`, and `M-m`.
+
+   * Editing: typing, including in wrapped lines and when auto-fill breaks a
+     line, plus Enter, Backspace, Delete, `C-d`, `C-k`, `C-o`, `C-j`, `C-t`,
+     the `M-` commands that work on words or spaces, and `C-y` when it saw
+     what you killed.
+
+   * Jumping to the minibuffer with `M-x`, and typing there.
+
+Anything that depends on something the client can't see, such as scrolling,
+searching, or undo, still takes a round trip, as do any keys you press before
+that finishes. When a prediction is wrong, the screen corrects itself once the
+server's version arrives. Outside Emacs it predicts the same way as regular
+Mosh.
+
+Using it
+--------
+
+Only the client is changed, so your server just needs regular Mosh. On your own
+computer, install regular Mosh too, for its `mosh` script. Then build this
+repository (there's more on dependencies under "Notes for developers" below):
+
+```
+$ ./autogen.sh
+$ ./configure
+$ make
+```
+
+On a Mac with Homebrew, `configure` needs help finding some libraries:
+
+```
+$ brew install autoconf automake pkgconf protobuf openssl@3 ncurses
+$ export PKG_CONFIG_PATH="$(brew --prefix openssl@3)/lib/pkgconfig:$(brew --prefix ncurses)/lib/pkgconfig"
+```
+
+Emacs prediction is off unless you set `MOSH_PREDICT_EMACS=yes`:
+
+```
+$ MOSH_PREDICT_EMACS=yes mosh --client=/path/to/this/repo/src/frontend/mosh-client yourserver
+```
+
+It's built for one person's setup
+---------------------------------
+
+The key bindings are hardcoded, not learned from your Emacs. It assumes:
+
+   * Standard key bindings, except that `C-h` is Backspace, as with
+     `(keyboard-translate ?\C-h ?\C-?)`. By default `C-h` opens help, which
+     this will predict wrongly.
+
+   * If you use auto-fill, that your `fill-column` is the default of 70.
+
+   * No side-by-side windows.
+
+If your setup is different, you'll probably want to change the code to match,
+or point a coding agent at it along with your `.emacs`. The predictions are in
+[`src/frontend/emacspredict.cc`](src/frontend/emacspredict.cc). Setting
+`MOSH_EMACS_DEBUG=FILE` logs the keys it couldn't predict or got wrong, without
+logging what you type.
+
+One thing to watch for: if you type a password into Emacs, the first few
+characters may briefly show on your screen.
+
+The rest of this README is from regular Mosh.
+
+----
+
 [![ci](https://github.com/mobile-shell/mosh/actions/workflows/ci.yml/badge.svg)](https://github.com/mobile-shell/mosh/actions/workflows/ci.yml)
 
 Mosh: the mobile shell
