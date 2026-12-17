@@ -328,7 +328,275 @@ static bool auto_fill_on( const Framebuffer& fb, int bottom )
   return row_text( fb, bottom + 1 ).find( "Fill" ) != std::string::npos;
 }
 
-static bool edit_line( Framebuffer& fb, const Key& key, int top, int bottom, bool underline )
+/* ---- Words ---- */
+
+struct Pos
+{
+  int row, col;
+};
+
+static int ascii( const Cell& c )
+{
+  if ( c.is_blank() ) {
+    return ' ';
+  }
+  std::string s;
+  c.print_grapheme( s );
+  return s.size() == 1 ? s[0] : -1;
+}
+
+/* What counts as part of a word, which depends on the major mode. */
+class WordSyntax
+{
+private:
+  bool text, markup, go;
+
+public:
+  WordSyntax( const Framebuffer& fb, int bottom ) : text( false ), markup( false ), go( false )
+  {
+    std::string bar = row_text( fb, bottom + 1 );
+    go = bar.find( "(Go" ) != std::string::npos;
+    for ( char& c : bar ) {
+      c = tolower( c );
+    }
+    text = bar.find( "(text" ) != std::string::npos;
+    markup = bar.find( "html" ) != std::string::npos || bar.find( "(fundamental" ) != std::string::npos;
+  }
+
+  /* 1 if it's in a word, 0 if not, -1 if we don't know */
+  int in_word( const Cell& cell ) const
+  {
+    const int c = ascii( cell );
+    if ( c < 0 ) {
+      return -1;
+    }
+    return isalnum( c ) || ( c == '\'' && text ) || ( ( c == '$' || c == '%' ) && ( text || markup ) )
+           || ( c == '_' && go );
+  }
+};
+
+/* Number of columns of buffer text on this row, or -1 if we can't tell. */
+static int row_length( const Framebuffer& fb, int row )
+{
+  if ( full_row( fb, row ) ) {
+    return continued( fb, row ) && text_end( fb, row ) >= 0 ? fb.ds.get_width() - 1 : -1;
+  }
+  return text_end( fb, row );
+}
+
+static bool word_right( const Framebuffer& fb, int bottom, const WordSyntax& syntax, Pos& p )
+{
+  bool in_word = false;
+  while ( true ) {
+    const int length = row_length( fb, p.row );
+    if ( length < 0 ) {
+      return false;
+    }
+    for ( ; p.col < length; p.col++ ) {
+      const int w = syntax.in_word( *fb.get_cell( p.row, p.col ) );
+      if ( w < 0 ) {
+        return false;
+      }
+      if ( in_word && !w ) {
+        return true;
+      }
+      in_word = w;
+    }
+    if ( in_word && !full_row( fb, p.row ) ) {
+      return true;
+    }
+    if ( p.row == bottom ) {
+      return false;
+    }
+    p.row++;
+    p.col = 0;
+  }
+}
+
+static bool word_left( const Framebuffer& fb, int top, const WordSyntax& syntax, Pos& p )
+{
+  bool in_word = false;
+  while ( true ) {
+    for ( ; p.col > 0; p.col-- ) {
+      const int w = syntax.in_word( *fb.get_cell( p.row, p.col - 1 ) );
+      if ( w < 0 ) {
+        return false;
+      }
+      if ( in_word && !w ) {
+        return true;
+      }
+      in_word = w;
+    }
+    if ( in_word && ( p.row == top || !full_row( fb, p.row - 1 ) ) ) {
+      return true;
+    }
+    if ( p.row == top ) {
+      return false;
+    }
+    p.row--;
+    p.col = row_length( fb, p.row );
+    if ( p.col < 0 ) {
+      return false;
+    }
+  }
+}
+
+static int index_in( const Framebuffer& fb, const Line& line, const Pos& p )
+{
+  return ( p.row - line.first ) * ( fb.ds.get_width() - 1 ) + p.col;
+}
+
+/* ---- Killing ---- */
+
+static void add_kill( Context& context, bool append, bool before, const Text& text )
+{
+  if ( !append ) {
+    context.kill = std::make_shared<const Text>( text );
+  } else if ( context.kill ) {
+    Text joined = before ? text : *context.kill;
+    const Text& rest = before ? *context.kill : text;
+    joined.back().insert( joined.back().end(), rest.front().begin(), rest.front().end() );
+    joined.insert( joined.end(), rest.begin() + 1, rest.end() );
+    context.kill = std::make_shared<const Text>( joined );
+  }
+  /* else it's added to something we don't know, so we still don't know */
+  context.last_kill = true;
+}
+
+static bool is_kill( Op op )
+{
+  return op == Op::KillLine || op == Op::KillWord || op == Op::BackwardKillWord;
+}
+
+/* Update context for a key we couldn't predict, other than the goal. */
+static void skip_key( Context& context, const Key& key )
+{
+  const bool may_kill = is_kill( key.op ) || key.op == Op::Unknown || key.op == Op::MetaX;
+  if ( may_kill ) {
+    context.kill.reset();
+  }
+  context.last_kill = may_kill;
+  context.last_one_space = key.op == Op::OneSpace;
+}
+
+/* Delete from a to b, which may be on different lines. */
+static bool delete_range( Framebuffer& fb, int top, int bottom, const Pos& a, const Pos& b, Text& deleted )
+{
+  Line first, last;
+  if ( !read_line( fb, a.row, top, bottom, first ) || !read_line( fb, b.row, top, bottom, last ) ) {
+    return false;
+  }
+  const int from = index_in( fb, first, a ), to = index_in( fb, last, b );
+  if ( from > int( first.cells.size() ) || to > int( last.cells.size() ) ) {
+    return false;
+  }
+  deleted.clear();
+  if ( first.first == last.first ) {
+    deleted.emplace_back( first.cells.begin() + from, first.cells.begin() + to );
+  } else {
+    deleted.emplace_back( first.cells.begin() + from, first.cells.end() );
+    for ( int r = first.last + 1; r < last.first; ) {
+      Line middle;
+      if ( !read_line( fb, r, top, bottom, middle ) ) {
+        return false;
+      }
+      deleted.push_back( middle.cells );
+      r = middle.last + 1;
+    }
+    deleted.emplace_back( last.cells.begin(), last.cells.begin() + to );
+  }
+  std::vector<Cell> rest( first.cells.begin(), first.cells.begin() + from );
+  rest.insert( rest.end(), last.cells.begin() + to, last.cells.end() );
+  return write_lines( fb, first.first, last.last, bottom, { rest }, 0, from );
+}
+
+static bool edit_words( Framebuffer& fb, const Key& key, int top, int bottom, bool append_kill, Context& context )
+{
+  const WordSyntax syntax( fb, bottom );
+  const Pos point = { fb.ds.get_cursor_row(), fb.ds.get_cursor_col() };
+  Pos target = point;
+
+  if ( key.op == Op::KillWord || key.op == Op::BackwardKillWord ) {
+    const bool back = key.op == Op::BackwardKillWord;
+    if ( !( back ? word_left( fb, top, syntax, target ) : word_right( fb, bottom, syntax, target ) ) ) {
+      return false;
+    }
+    Text deleted;
+    if ( !delete_range( fb, top, bottom, back ? target : point, back ? point : target, deleted ) ) {
+      return false;
+    }
+    add_kill( context, append_kill, back, deleted );
+    return true;
+  }
+
+  Line line;
+  if ( !read_line( fb, point.row, top, bottom, line ) ) {
+    return false;
+  }
+  std::vector<Cell>& cells = line.cells;
+  const int size = cells.size();
+
+  if ( key.op == Op::TransposeWords ) {
+    Pos start1 = point;
+    if ( !word_left( fb, top, syntax, start1 ) ) {
+      return false;
+    }
+    Pos end1 = start1;
+    if ( !word_right( fb, bottom, syntax, end1 ) ) {
+      return false;
+    }
+    Pos end2 = end1;
+    if ( !word_right( fb, bottom, syntax, end2 ) ) {
+      return false;
+    }
+    Pos start2 = end2;
+    if ( !word_left( fb, top, syntax, start2 ) ) {
+      return false;
+    }
+    const int s1 = index_in( fb, line, start1 ), e1 = index_in( fb, line, end1 );
+    const int s2 = index_in( fb, line, start2 ), e2 = index_in( fb, line, end2 );
+    if ( s1 < 0 || s2 < e1 || e2 > size ) {
+      return false; /* not all on this line */
+    }
+    std::vector<Cell> swapped( cells.begin(), cells.begin() + s1 );
+    swapped.insert( swapped.end(), cells.begin() + s2, cells.begin() + e2 );
+    swapped.insert( swapped.end(), cells.begin() + e1, cells.begin() + s2 );
+    swapped.insert( swapped.end(), cells.begin() + s1, cells.begin() + e1 );
+    swapped.insert( swapped.end(), cells.begin() + e2, cells.end() );
+    return write_lines( fb, line.first, line.last, bottom, { swapped }, 0, e2 );
+  }
+
+  /* Changing case. */
+  if ( !word_right( fb, bottom, syntax, target ) ) {
+    return false;
+  }
+  const int end = index_in( fb, line, target );
+  if ( target.row > line.last || end > size ) {
+    return false;
+  }
+  bool in_word = false;
+  for ( int i = line.point; i < end; i++ ) {
+    const int c = ascii( cells[i] );
+    const bool upper = key.op == Op::Upcase || ( key.op == Op::Capitalize && !in_word );
+    const int changed = upper ? toupper( c ) : tolower( c );
+    if ( changed != c ) {
+      const Renditions r = cells[i].get_renditions();
+      cells[i].reset( 0 );
+      cells[i].set_renditions( r );
+      cells[i].append( changed );
+    }
+    in_word = syntax.in_word( cells[i] );
+  }
+  return write_lines( fb, line.first, line.last, bottom, { cells }, 0, end );
+}
+
+static bool edit_line( Framebuffer& fb,
+                       const Key& key,
+                       int top,
+                       int bottom,
+                       bool append_kill,
+                       Context& context,
+                       bool underline )
 {
   const int row = fb.ds.get_cursor_row();
   Line line;
@@ -355,23 +623,26 @@ static bool edit_line( Framebuffer& fb, const Key& key, int top, int bottom, boo
       if ( point != size || cells[0].is_blank() ) {
         return false;
       }
-      int at = FILL_COLUMN;
-      while ( at > 0 && !cells[at].is_blank() ) {
-        at--;
+      Text lines;
+      while ( int( cells.size() ) > FILL_COLUMN ) {
+        int at = FILL_COLUMN;
+        while ( at > 0 && !cells[at].is_blank() ) {
+          at--;
+        }
+        if ( at == int( cells.size() ) - 1 ) {
+          break; /* Only the space just typed is too far right: Emacs waits. */
+        }
+        /* By default Emacs won't break after the end of a sentence unless it
+           has two spaces. */
+        if ( at == 0 || cells[at - 1].is_blank() || cell_is( cells[at - 1], '.' )
+             || cell_is( cells[at - 1], '?' ) || cell_is( cells[at - 1], '!' ) ) {
+          return false;
+        }
+        lines.emplace_back( cells.begin(), cells.begin() + at );
+        cells.erase( cells.begin(), cells.begin() + at + 1 );
       }
-      if ( at == point ) {
-        /* Only the space just typed is too far right: Emacs waits. */
-        return write_lines( fb, line.first, line.last, bottom, { cells }, 0, point + 1 );
-      }
-      /* By default Emacs won't break after the end of a sentence unless it
-         has two spaces. */
-      if ( at == 0 || cells[at - 1].is_blank() || cell_is( cells[at - 1], '.' ) || cell_is( cells[at - 1], '?' )
-           || cell_is( cells[at - 1], '!' ) ) {
-        return false;
-      }
-      const std::vector<Cell> head( cells.begin(), cells.begin() + at );
-      const std::vector<Cell> tail( cells.begin() + at + 1, cells.end() );
-      return write_lines( fb, line.first, line.last, bottom, { head, tail }, 1, tail.size() );
+      lines.push_back( cells );
+      return write_lines( fb, line.first, line.last, bottom, lines, lines.size() - 1, cells.size() );
     }
 
     case Op::Backspace:
@@ -396,25 +667,106 @@ static bool edit_line( Framebuffer& fb, const Key& key, int top, int bottom, boo
           return false;
         }
         cells.insert( cells.end(), next.cells.begin(), next.cells.end() );
+        if ( key.op == Op::KillLine ) {
+          add_kill( context, append_kill, false, Text( 2 ) );
+        }
         return write_lines( fb, line.first, next.last, bottom, { cells }, 0, point );
       }
       if ( key.op == Op::Delete ) {
         cells.erase( cells.begin() + point );
       } else {
+        add_kill( context, append_kill, false, { { cells.begin() + point, cells.end() } } );
         cells.erase( cells.begin() + point, cells.end() );
       }
       return write_lines( fb, line.first, line.last, bottom, { cells }, 0, point );
 
-    case Op::Newline: {
+    case Op::Newline:
+    case Op::PlainNewline:
+    case Op::OpenLine: {
       /* Electric indentation depends on the mode; only predict lines that
-         aren't indented. */
-      if ( ( size > 0 && cells[0].is_blank() ) || ( point < size && cells[point].is_blank() )
-           || ( point > FILL_COLUMN && auto_fill_on( fb, bottom ) ) ) {
+         aren't indented.  C-j and C-o don't indent. */
+      if ( key.op == Op::Newline
+           && ( ( size > 0 && cells[0].is_blank() ) || ( point < size && cells[point].is_blank() ) ) ) {
+        return false;
+      }
+      if ( point > FILL_COLUMN && auto_fill_on( fb, bottom ) ) {
         return false;
       }
       const std::vector<Cell> head( cells.begin(), cells.begin() + point );
       const std::vector<Cell> tail( cells.begin() + point, cells.end() );
+      if ( key.op == Op::OpenLine ) {
+        return write_lines( fb, line.first, line.last, bottom, { head, tail }, 0, point );
+      }
       return write_lines( fb, line.first, line.last, bottom, { head, tail }, 1, 0 );
+    }
+
+    case Op::TransposeChars: {
+      /* At the end of a line this swaps the two characters before point. */
+      const int at = point >= size ? point - 1 : point;
+      if ( at < 1 ) {
+        return false; /* swaps with a newline */
+      }
+      std::swap( cells[at - 1], cells[at] );
+      return write_lines( fb, line.first, line.last, bottom, { cells }, 0, at + 1 );
+    }
+
+    case Op::DeleteSpace:
+    case Op::OneSpace: {
+      int from = point, to = point;
+      while ( from > 0 && cells[from - 1].is_blank() ) {
+        from--;
+      }
+      while ( to < size && cells[to].is_blank() ) {
+        to++;
+      }
+      cells.erase( cells.begin() + from, cells.begin() + to );
+      if ( key.op == Op::OneSpace ) {
+        cells.insert( cells.begin() + from, Cell( 0 ) );
+        from++;
+      }
+      return write_lines( fb, line.first, line.last, bottom, { cells }, 0, from );
+    }
+
+    case Op::JoinLine: {
+      Line previous;
+      if ( line.first == top || !read_line( fb, line.first - 1, top, bottom, previous ) ) {
+        return false;
+      }
+      std::vector<Cell>& joined = previous.cells;
+      while ( !joined.empty() && joined.back().is_blank() ) {
+        joined.pop_back();
+      }
+      auto rest = cells.begin();
+      while ( rest != cells.end() && rest->is_blank() ) {
+        ++rest;
+      }
+      const int joint = joined.size();
+      if ( joint > 0 && rest != cells.end() && !strchr( "([{", std::max( 1, ascii( joined.back() ) ) )
+           && !strchr( ")]}", std::max( 1, ascii( *rest ) ) ) ) {
+        joined.push_back( Cell( 0 ) );
+      }
+      joined.insert( joined.end(), rest, cells.end() );
+      return write_lines( fb, previous.first, line.last, bottom, { joined }, 0, joint );
+    }
+
+    case Op::Yank: {
+      if ( !context.kill ) {
+        return false;
+      }
+      Text lines = *context.kill;
+      for ( auto& l : lines ) {
+        for ( Cell& c : l ) {
+          if ( !c.is_blank() ) {
+            Renditions r = c.get_renditions();
+            r.set_attribute( Renditions::underlined, underline );
+            c.set_renditions( r );
+          }
+        }
+      }
+      const int end = lines.back().size() + ( lines.size() == 1 ? point : 0 );
+      lines.front().insert( lines.front().begin(), cells.begin(), cells.begin() + point );
+      lines.back().insert( lines.back().end(), cells.begin() + point, cells.end() );
+      return write_lines( fb, line.first, line.last, bottom, lines, lines.size() - 1, end );
     }
 
     default:
@@ -462,12 +814,19 @@ static bool apply_in_minibuffer( Framebuffer& fb, const Key& key, bool underline
   }
 }
 
-bool apply_key( Framebuffer& fb, const Key& key, int& goal, bool underline )
+bool apply_key( Framebuffer& fb, const Key& key, Context& context, bool underline )
 {
   const int width = fb.ds.get_width(), height = fb.ds.get_height();
   const int row = fb.ds.get_cursor_row(), col = fb.ds.get_cursor_col();
+  int& goal = context.goal;
   const int old_goal = goal;
+  const bool append_kill = context.last_kill, repeated_space = context.last_one_space;
   goal = -1;
+  context.last_kill = false;
+  context.last_one_space = key.op == Op::OneSpace;
+  if ( key.op == Op::MetaX ) {
+    context.kill.reset(); /* who knows what it'll run */
+  }
 
   const Prompt prompt = active_prompt( fb );
   if ( prompt == Prompt::SingleKey ) {
@@ -484,7 +843,8 @@ bool apply_key( Framebuffer& fb, const Key& key, int& goal, bool underline )
   }
 
   if ( prompt == Prompt::ISearch ) {
-    if ( key.op == Op::Insert || key.op == Op::Backspace || key.op == Op::Unknown ) {
+    if ( key.op == Op::Insert || key.op == Op::Backspace || key.op == Op::PlainNewline || key.op == Op::Yank
+         || key.op == Op::Capitalize || key.op == Op::Harmless || key.op == Op::Unknown ) {
       return false;
     }
     /* Anything else ends the search, and all but return then acts as usual. */
@@ -571,7 +931,48 @@ bool apply_key( Framebuffer& fb, const Key& key, int& goal, bool underline )
     case Op::Delete:
     case Op::KillLine:
     case Op::Newline:
-      return edit_line( fb, key, top, bottom, underline );
+    case Op::PlainNewline:
+    case Op::OpenLine:
+    case Op::TransposeChars:
+    case Op::DeleteSpace:
+    case Op::JoinLine:
+    case Op::Yank:
+      return edit_line( fb, key, top, bottom, append_kill, context, underline );
+
+    case Op::OneSpace:
+      return !repeated_space && edit_line( fb, key, top, bottom, append_kill, context, underline );
+
+    case Op::KillWord:
+    case Op::BackwardKillWord:
+    case Op::TransposeWords:
+    case Op::Upcase:
+    case Op::Downcase:
+    case Op::Capitalize:
+      return edit_words( fb, key, top, bottom, append_kill, context );
+
+    case Op::WordLeft:
+    case Op::WordRight: {
+      const WordSyntax syntax( fb, bottom );
+      Pos p = { row, col };
+      if ( !( key.op == Op::WordLeft ? word_left( fb, top, syntax, p ) : word_right( fb, bottom, syntax, p ) ) ) {
+        return false;
+      }
+      move_to( fb, p.row, p.col );
+      return true;
+    }
+
+    case Op::Indentation: {
+      Line line;
+      if ( !read_line( fb, row, top, bottom, line ) ) {
+        return false;
+      }
+      int i = 0;
+      while ( i < int( line.cells.size() ) && line.cells[i].is_blank() ) {
+        i++;
+      }
+      move_to( fb, line.first + i / ( width - 1 ), i % ( width - 1 ) );
+      return true;
+    }
 
     case Op::MetaX: {
       if ( !is_bar_row( fb, height - 2 ) ) {
@@ -589,6 +990,7 @@ bool apply_key( Framebuffer& fb, const Key& key, int& goal, bool underline )
     case Op::SetMark:
       return true;
 
+    case Op::Harmless:
     case Op::Unknown:
       return false;
   }
@@ -612,20 +1014,50 @@ Key KeyParser::ground( unsigned char c )
       return { Op::LineEnd, 0 };
     case 0x06:
       return { Op::Right, 0 };
+    case 0x0a:
+      return { Op::PlainNewline, 0 };
     case 0x0b:
       return { Op::KillLine, 0 };
     case 0x0d:
       return { Op::Newline, 0 };
     case 0x0e:
       return { Op::Down, 0 };
+    case 0x0f:
+      return { Op::OpenLine, 0 };
     case 0x10:
       return { Op::Up, 0 };
-    case 0x03: /* C-c, C-x: the next key is part of a command */
-    case 0x18:
-      state = Prefix;
-      return { Op::Unknown, 0 };
+    case 0x14:
+      return { Op::TransposeChars, 0 };
+    case 0x19:
+      return { Op::Yank, 0 };
     case 0x7f:
       return { Op::Backspace, 0 };
+
+    case 0x03: /* C-c */
+      state = Prefix;
+      prefix = 'c';
+      return { Op::Unknown, 0 };
+    case 0x18: /* C-x */
+      state = Prefix;
+      prefix = 'x';
+      return { Op::Harmless, 0 };
+    case 0x11: /* C-q */
+      state = Quoted;
+      octal = false;
+      return { Op::Harmless, 0 };
+    case 0x15: /* C-u */
+      starts_argument = true;
+      return { Op::Harmless, 0 };
+
+    case 0x07: /* C-g */
+    case 0x09: /* TAB */
+    case 0x0c: /* C-l */
+    case 0x12: /* C-r */
+    case 0x13: /* C-s */
+    case 0x16: /* C-v */
+    case 0x1f: /* C-_ */
+      return { Op::Harmless, 0 };
+
     default:
       if ( c >= 0x20 && c < 0x7f ) {
         return { Op::Insert, wchar_t( c ) };
@@ -634,45 +1066,123 @@ Key KeyParser::ground( unsigned char c )
   }
 }
 
-bool KeyParser::input( unsigned char c, Key& key )
+Key KeyParser::meta( unsigned char c )
+{
+  switch ( c ) {
+    case 'x':
+      return { Op::MetaX, 0 };
+    case 'b':
+      return { Op::WordLeft, 0 };
+    case 'f':
+      return { Op::WordRight, 0 };
+    case 'd':
+      return { Op::KillWord, 0 };
+    case 0x7f:
+      return { Op::BackwardKillWord, 0 };
+    case 't':
+      return { Op::TransposeWords, 0 };
+    case 'u':
+      return { Op::Upcase, 0 };
+    case 'l':
+      return { Op::Downcase, 0 };
+    case 'c':
+      return { Op::Capitalize, 0 };
+    case 'm':
+      return { Op::Indentation, 0 };
+    case '\\':
+      return { Op::DeleteSpace, 0 };
+    case ' ':
+      return { Op::OneSpace, 0 };
+    case '^':
+      return { Op::JoinLine, 0 };
+    case 'g':
+    case 's':
+      state = Prefix;
+      prefix = c;
+      return { Op::Harmless, 0 };
+    default:
+      if ( ( c >= '0' && c <= '9' ) || c == '-' ) {
+        starts_argument = true;
+        return { Op::Harmless, 0 };
+      }
+      return { c && strchr( "v<>{}aeq/%;$", c ) ? Op::Harmless : Op::Unknown, 0 };
+  }
+}
+
+Key KeyParser::control_sequence( unsigned char c ) const
+{
+  const bool modified = params == "1;5" || params == "1;3"; /* control or meta */
+  if ( params.empty() || modified ) {
+    switch ( c ) {
+      case 'A':
+        return { modified ? Op::Harmless : Op::Up, 0 };
+      case 'B':
+        return { modified ? Op::Harmless : Op::Down, 0 };
+      case 'C':
+        return { modified ? Op::WordRight : Op::Right, 0 };
+      case 'D':
+        return { modified ? Op::WordLeft : Op::Left, 0 };
+      case 'F':
+      case 'H':
+        return { Op::Harmless, 0 }; /* end, home */
+    }
+  }
+  if ( c == '~' && params == "3" ) {
+    return { Op::Delete, 0 };
+  }
+  if ( c == '~' && ( params == "1" || params == "4" || params == "5" || params == "6" ) ) {
+    return { Op::Harmless, 0 }; /* home, end, page up, page down */
+  }
+  return { Op::Unknown, 0 };
+}
+
+/* The key after a prefix, which might be another prefix. */
+Key KeyParser::after_prefix( unsigned char c )
+{
+  const char was = prefix;
+  auto one_of = [&]( const char* set ) { return c && strchr( set, c ); };
+  state = Ground;
+  if ( was == 'x' && one_of( "wvtrpna8654x\r\x0b" ) ) {
+    state = Prefix;
+    prefix = c == 'r' || c == 'a' ? c : '*';
+  } else if ( ( was == 'r' && one_of( "sixjfwgn+ " ) ) /* these ask for a register */
+              || ( was == 'a' && c == 'i' ) || ( was == 's' && c == 'h' ) ) {
+    state = Prefix;
+    prefix = '*';
+  }
+  /* C-x: evaluating, macros, repeating, and C-x DEL might change the kill
+     ring. */
+  if ( was == 'c' || ( was == 'x' && one_of( "\x05\x7f()ez" ) ) ) {
+    return { Op::Unknown, 0 };
+  }
+  return { Op::Harmless, 0 };
+}
+
+bool KeyParser::parse( unsigned char c, Key& key )
 {
   switch ( state ) {
     case Escape:
       if ( c == '[' || c == 'O' ) {
         state = Control_Sequence;
-        csi_has_params = false;
+        params.clear();
         return false;
       }
       if ( c == 0x1b ) {
         return false;
       }
       state = Ground;
-      key = { c == 'x' ? Op::MetaX : Op::Unknown, 0 };
+      key = in_prefix ? Key { Op::Unknown, 0 } : meta( c );
       return true;
 
     case Control_Sequence:
       if ( c < 0x40 || c > 0x7e ) {
-        csi_has_params = true;
+        if ( params.size() < 16 ) {
+          params.push_back( c );
+        }
         return false;
       }
       state = Ground;
-      key = { Op::Unknown, 0 };
-      if ( !csi_has_params ) {
-        switch ( c ) {
-          case 'A':
-            key.op = Op::Up;
-            break;
-          case 'B':
-            key.op = Op::Down;
-            break;
-          case 'C':
-            key.op = Op::Right;
-            break;
-          case 'D':
-            key.op = Op::Left;
-            break;
-        }
-      }
+      key = in_prefix ? Key { Op::Harmless, 0 } : control_sequence( c );
       return true;
 
     case UTF8:
@@ -685,18 +1195,34 @@ bool KeyParser::input( unsigned char c, Key& key )
       return true;
 
     case Prefix:
-      state = Ground;
       if ( c == 0x1b ) {
         state = Escape;
+        in_prefix = true;
         return false;
       }
-      key = { Op::Unknown, 0 };
+      key = after_prefix( c );
       return true;
+
+    case Quoted:
+      /* One character, or the octal code for one, which ends with the first
+         character that isn't a digit.  If that's return it's ignored. */
+      if ( c >= '0' && c <= '7' ) {
+        octal = true;
+        key = { Op::Harmless, 0 };
+        return true;
+      }
+      state = Ground;
+      if ( octal ? c == '\r' : c < 0x80 ) {
+        key = { Op::Harmless, 0 };
+        return true;
+      }
+      break;
 
     case Ground:
       break;
   }
 
+  in_prefix = false;
   if ( c == 0x1b ) {
     state = Escape;
     return false;
@@ -708,6 +1234,28 @@ bool KeyParser::input( unsigned char c, Key& key )
     return false;
   }
   key = ground( c );
+  return true;
+}
+
+bool KeyParser::input( unsigned char c, Key& key )
+{
+  if ( c == 0x08 ) {
+    c = 0x7f; /* assumes (keyboard-translate ?\C-h ?\C-?) */
+  }
+  starts_argument = false;
+  if ( !parse( c, key ) ) {
+    return false;
+  }
+  if ( starts_argument ) {
+    argument = true;
+  } else if ( argument ) {
+    /* More of the argument, or a command that it changes. */
+    const bool more = key.op == Op::Insert && ( ( key.ch >= L'0' && key.ch <= L'9' ) || key.ch == L'-' );
+    const bool may_kill = is_kill( key.op ) || key.op == Op::MetaX || key.op == Op::Unknown
+                          || key.op == Op::Delete || key.op == Op::Backspace;
+    key = { may_kill ? Op::Unknown : Op::Harmless, 0 };
+    argument = more || state != Ground;
+  }
   return true;
 }
 
@@ -863,6 +1411,10 @@ void Engine::resync( uint64_t now )
       }
     }
     applied = guess;
+    if ( snapshot( acked ).valid ) {
+      /* We don't know what went wrong, so what we'd yank may be wrong too. */
+      ( applied == 0 ? before : keys[applied - 1].after ).context.kill.reset();
+    }
   }
 }
 
@@ -883,7 +1435,9 @@ void Engine::replay( void )
   if ( !is_active ) {
     for ( auto& k : keys ) {
       k.after.valid = false;
+      k.after.context = Context();
     }
+    before.context = Context();
     return;
   }
 
@@ -894,13 +1448,13 @@ void Engine::replay( void )
   base.text = row_text( model, base.row );
   /* The goal column isn't on the screen, but we know it from the keys, even
      when a run of vertical moves scrolled and we couldn't predict it. */
-  int goal = base.goal;
+  Context context = base.context;
   base.valid = true;
 
   bool ok = true, display = true;
   for ( size_t n = applied; n < keys.size(); n++ ) {
     PendingKey& k = keys[n];
-    if ( ok && !apply_key( model, k.key, goal, underline ) ) {
+    if ( ok && !apply_key( model, k.key, context, underline ) ) {
       ok = false;
       if ( !k.logged ) {
         debug( "can't predict key %d at (%d,%d)", int( k.key.op ), n == applied ? base.row : keys[n - 1].after.row,
@@ -909,10 +1463,13 @@ void Engine::replay( void )
       }
     }
     k.after.valid = ok;
-    k.after.goal = goal;
+    if ( !ok ) {
+      skip_key( context, k.key );
+    }
+    k.after.context = context;
     if ( !ok ) {
       if ( n + 1 < keys.size() && keys[n + 1].key.op != Op::Up && keys[n + 1].key.op != Op::Down ) {
-        goal = -1;
+        context.goal = -1;
       }
       continue;
     }

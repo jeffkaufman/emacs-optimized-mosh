@@ -21,7 +21,9 @@
 
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "src/terminal/terminalframebuffer.h"
 
@@ -64,7 +66,24 @@ enum class Op
   Newline,
   MetaX,
   SetMark,
-  Unknown /* can't predict */
+  WordLeft,
+  WordRight,
+  Indentation,    /* M-m */
+  TransposeChars, /* C-t */
+  TransposeWords, /* M-t */
+  KillWord,
+  BackwardKillWord,
+  Upcase,
+  Downcase,
+  Capitalize,
+  OpenLine,     /* C-o */
+  PlainNewline, /* C-j */
+  DeleteSpace,  /* M-\\ */
+  OneSpace,     /* M-SPC */
+  JoinLine,     /* M-^ */
+  Yank,
+  Harmless, /* can't predict, but doesn't change the kill ring */
+  Unknown   /* can't predict */
 };
 
 struct Key
@@ -73,11 +92,23 @@ struct Key
   wchar_t ch;
 };
 
-/* Apply a key to fb the way Emacs would.  goal is the goal column for runs
-   of vertical moves: -1 if the last key wasn't one.  If underline is set,
-   underline typed text.  Returns false, leaving
-   fb in an unspecified state, if we can't tell what Emacs would do. */
-bool apply_key( Framebuffer& fb, const Key& key, int& goal, bool underline );
+/* Text as lines of cells: n lines have n-1 newlines between them. */
+using Text = std::vector<std::vector<Terminal::Cell>>;
+
+/* What Emacs remembers from one key to the next. */
+struct Context
+{
+  int goal;                         /* goal column for runs of vertical moves, or -1 */
+  bool last_kill;                   /* would another kill add to this one? */
+  bool last_one_space;              /* a second M-SPC does something else */
+  std::shared_ptr<const Text> kill; /* what C-y would insert, if we know */
+  Context() : goal( -1 ), last_kill( false ), last_one_space( false ), kill() {}
+};
+
+/* Apply a key to fb the way Emacs would.  If underline is set, underline
+   typed text.  Returns false, leaving fb in an unspecified state, if we
+   can't tell what Emacs would do. */
+bool apply_key( Framebuffer& fb, const Key& key, Context& context, bool underline );
 
 /* Turns bytes from the keyboard into keys. */
 class KeyParser
@@ -88,17 +119,30 @@ private:
     Ground,
     Escape,
     Control_Sequence,
-    Prefix,
+    Prefix, /* the next key is part of a command, like C-x */
+    Quoted, /* after C-q */
     UTF8
   } state;
-  bool csi_has_params;
+  char prefix;          /* which prefix, when in Prefix */
+  bool in_prefix;       /* Escape or Control_Sequence came after a prefix */
+  bool octal;           /* Quoted has seen a digit */
+  bool argument;        /* in a prefix argument: C-u or M-digit */
+  bool starts_argument; /* the key just parsed was one of those */
+  std::string params;
   int utf8_left;
   wchar_t utf8_char;
 
   Key ground( unsigned char c );
+  Key meta( unsigned char c );
+  Key control_sequence( unsigned char c ) const;
+  Key after_prefix( unsigned char c );
+  bool parse( unsigned char c, Key& key );
 
 public:
-  KeyParser() : state( Ground ), csi_has_params( false ), utf8_left( 0 ), utf8_char( 0 ) {}
+  KeyParser()
+    : state( Ground ), prefix( 0 ), in_prefix( false ), octal( false ), argument( false ), starts_argument( false ),
+      params(), utf8_left( 0 ), utf8_char( 0 )
+  {}
   /* Returns true if c completed a key. */
   bool input( unsigned char c, Key& key );
 };
@@ -109,9 +153,10 @@ private:
   struct Snapshot
   {
     bool valid;
-    int row, col, goal;
+    int row, col;
+    Context context;
     std::string text; /* of the cursor's row */
-    Snapshot() : valid( false ), row( 0 ), col( 0 ), goal( -1 ), text() {}
+    Snapshot() : valid( false ), row( 0 ), col( 0 ), context(), text() {}
   };
 
   struct PendingKey
